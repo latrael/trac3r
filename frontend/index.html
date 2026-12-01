@@ -11,9 +11,6 @@
       --line: #232830;
       --text: #e6e9ef;
       --muted: #8a93a6;
-      --accent: #4ade80;
-      --warn: #facc15;
-      --bad: #f87171;
     }
     * { box-sizing: border-box; }
     body {
@@ -33,7 +30,6 @@
     }
     button { cursor: pointer; margin: 16px 0; }
     button:disabled { opacity: 0.6; cursor: progress; }
-    a { color: var(--accent); }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px ui-monospace, monospace; }
     @media (max-width: 600px) { .form { grid-template-columns: 1fr; } }
   </style>
@@ -58,7 +54,7 @@
           </select>
         </label>
       </div>
-      <button type="submit">Get payment offer</button>
+      <button type="submit" disabled>Get payment offer</button>
     </form>
     <p id="status" role="status"></p>
     <pre id="result" hidden></pre>
@@ -68,8 +64,7 @@
     </details>
   </main>
 
-  <script src="datasets.js"></script>
-  <script>
+  <script type="module">
     const form = document.getElementById("preview");
     const api = document.getElementById("api");
     const dataset = document.getElementById("dataset");
@@ -81,12 +76,34 @@
 
     api.value = localStorage.getItem("trac3r-api") || "http://localhost:8000";
 
-    function updateRequest() {
-      const rows = dataset.value === "clean" ? window.CLEAN_DATASET : window.TAMPERED_DATASET;
-      request.textContent = JSON.stringify({ algorithm: "trac3r-v1", dataset: rows }, null, 2);
+    async function loadDatasets() {
+      const response = await fetch("./datasets.json");
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const datasets = await response.json();
+      function updateRequest() {
+        const body = { algorithm: "trac3r-v1", dataset: datasets[dataset.value] };
+        request.textContent = JSON.stringify(body, null, 2);
+      }
+      dataset.addEventListener("change", updateRequest);
+      updateRequest();
+      button.disabled = false;
     }
-    dataset.addEventListener("change", updateRequest);
-    updateRequest();
+
+    function formatOffer(challenge, isX402) {
+      const encoded = isX402 ? challenge : challenge.match(/\brequest="([^"]+)"/)?.[1];
+      if (!encoded) return challenge;
+      try {
+        const base64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+        const bytes = Uint8Array.from(atob(base64), (value) => value.charCodeAt(0));
+        return JSON.stringify(JSON.parse(new TextDecoder().decode(bytes)), null, 2);
+      } catch {
+        return challenge;
+      }
+    }
+
+    loadDatasets().catch((error) => {
+      status.textContent = `Could not load sample datasets: ${error.message}`;
+    });
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -109,7 +126,7 @@
         status.textContent = response.status === 402 && challenge
           ? "402 Payment Required. Complete this request with a buyer client."
           : `HTTP ${response.status} ${response.statusText}`;
-        result.textContent = challenge ? `${header}: ${challenge}` : await response.text();
+        result.textContent = challenge ? formatOffer(challenge, isX402) : await response.text();
         result.hidden = false;
       } catch (error) {
         status.textContent = `Could not get offer: ${error.message}`;

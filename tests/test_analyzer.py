@@ -1,6 +1,4 @@
-import csv
 import unittest
-from pathlib import Path
 
 from backend.engine.analyzer import (
     analyze,
@@ -10,14 +8,7 @@ from backend.engine.analyzer import (
     check_timestamp_gaps,
     check_value_spikes,
 )
-
-
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def load_dataset(path: str) -> list[dict]:
-    with (ROOT / path).open(newline="") as handle:
-        return list(csv.DictReader(handle))
+from demo.demo_data import clean_dataset, tampered_dataset
 
 
 class AnalyzerTests(unittest.TestCase):
@@ -123,14 +114,14 @@ class AnalyzerTests(unittest.TestCase):
         )
 
     def test_clean_dataset(self):
-        result = analyze(load_dataset("demo-data/clean_dataset.csv"))
+        result = analyze(clean_dataset)
 
         self.assertEqual(result["status"], "verified")
         self.assertGreaterEqual(result["trustScore"], 0.90)
         self.assertEqual(result["flags"], [])
 
     def test_tampered_dataset(self):
-        result = analyze(load_dataset("demo-data/tampered_dataset.csv"))
+        result = analyze(tampered_dataset)
 
         self.assertEqual(result["status"], "flagged")
         self.assertLessEqual(result["trustScore"], 0.60)

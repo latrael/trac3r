@@ -69,7 +69,7 @@ backend/venv/bin/python -m demo.agent_demo mpp --dataset tampered
 backend/venv/bin/python -m pytest -q
 ```
 
-For a browser preview, run `python3 -m http.server 5500 --directory frontend` and open `http://localhost:5500`. The page and the Postman collection show the two payment offers and sample request JSON. To spend from a buyer's own wallet, set `TRAC3R_BUYER_KEY` in the buyer's shell and run one explicitly authorized request:
+For a browser preview, run `python3 -m http.server 5500 --directory frontend` and open `http://localhost:5500`. The page decodes the two payment offers and uses the same [sample datasets](frontend/datasets.json) as the CLI. The Postman collection also includes short requests to preview the offers. To spend from a buyer's own wallet, set `TRAC3R_BUYER_KEY` in the buyer's shell and run one explicitly authorized request:
 
 ```sh
 backend/venv/bin/python -m demo.agent_demo x402 --pay --recipient "$TRAC3R_X402_RECIPIENT"
