@@ -3,18 +3,16 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from x402.http.constants import PAYMENT_RESPONSE_HEADER
-from x402.http.utils import decode_payment_response_header
+from x402.http.utils import encode_payment_response_header
 
 from models.request import VerifyRequest
 from models.response import VerifyResponse
-from services.verification import (
-    VerificationUnavailable,
-    get_verification_result,
-    verify_and_store,
-)
-from services.x402_gate import NO_STORE, X402Gate, get_x402_gate
+from routes.fulfillment import NO_STORE, fulfill_verification
+from services.verification import get_verification_result
+from services.x402_gate import X402Gate, get_x402_gate
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/verify", tags=["verify"])
@@ -31,37 +29,21 @@ router = APIRouter(prefix="/verify", tags=["verify"])
 async def post_verify(
     body: VerifyRequest,
     request: Request,
-    response: Response,
     gate: Annotated[X402Gate | None, Depends(get_x402_gate)],
-) -> VerifyResponse:
+) -> Response:
     if gate is None:
         raise HTTPException(503, "x402 payments are unavailable", headers=NO_STORE)
 
-    receipt = await gate.settle(request)
-    headers = {**NO_STORE, PAYMENT_RESPONSE_HEADER: receipt}
-    try:
-        result = await verify_and_store(body)
-    except VerificationUnavailable as exc:
-        logger.error(
-            "x402 payment %s settled but proof %s could not be stored",
-            decode_payment_response_header(receipt).transaction,
-            exc.verification_hash,
-        )
-        raise HTTPException(
-            503,
-            detail={
-                "message": "Payment settled but verification storage is unavailable",
-                "hash": exc.verification_hash,
-            },
-            headers=headers,
-        ) from exc
-    response.headers.update(headers)
-    return result
+    payment = await gate.settle(request)
+    return await fulfill_verification(
+        body, payment.transaction, {PAYMENT_RESPONSE_HEADER: encode_payment_response_header(payment)}
+    )
 
 
 @router.get("/{hash_value}")
 async def get_verify(hash_value: str) -> dict:
     try:
         return await get_verification_result(hash_value)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except (BotoCoreError, ClientError) as exc:
+        logger.warning("Proof lookup failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "Verification storage is unavailable", headers=NO_STORE) from exc

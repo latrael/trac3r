@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -15,6 +17,7 @@ try:
 except ImportError:
     pass
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,9 +25,24 @@ from fastapi.responses import JSONResponse
 
 from routes.mpp import router as mpp_router
 from routes.verify import router as verify_router
-from services.mpp_gate import payment_lifespan
+from services.mpp_gate import mpp_lifespan
+from services.x402_gate import configure_x402
 
-app = FastAPI(title="trac3r API", lifespan=payment_lifespan)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async with (
+        httpx.AsyncClient(timeout=httpx.Timeout(30, connect=5)) as client,
+        mpp_lifespan(app, client),
+    ):
+        app.state.x402_gate = configure_x402(client)
+        try:
+            yield
+        finally:
+            app.state.x402_gate = None
+
+
+app = FastAPI(title="trac3r API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

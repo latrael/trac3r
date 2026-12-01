@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from aws.dynamodb import ensure_table, get_table  # noqa: E402
 from main import app  # noqa: E402
-from routes import mpp as mpp_route  # noqa: E402
+from routes import fulfillment  # noqa: E402
 from services import mpp_gate  # noqa: E402
 from services.verification import VerificationUnavailable  # noqa: E402
 
@@ -257,7 +257,7 @@ def test_mpp_receipt_survives_proof_write_failure(monkeypatch, tempo_rpc):
     async def failed_write(body):
         raise VerificationUnavailable(proof_hash)
 
-    monkeypatch.setattr(mpp_route, "verify_and_store", failed_write)
+    monkeypatch.setattr(fulfillment, "verify_and_store", failed_write)
     with TestClient(app) as client:
         headers = payment_credential(client, config)
         failed = client.post(ROUTE, json=PAYLOAD, headers=headers)

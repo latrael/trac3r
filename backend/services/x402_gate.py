@@ -20,7 +20,6 @@ from x402.http.constants import (
     PAYMENT_SIGNATURE_HEADER,
 )
 from x402.http.facilitator_client import (
-    AuthProvider,
     CreateHeadersAuthProvider,
     FacilitatorConfig,
 )
@@ -30,7 +29,13 @@ from x402.http.utils import (
     encode_payment_response_header,
 )
 from x402.mechanisms.evm.exact import ExactEvmServerScheme
-from x402.schemas import PaymentPayload, PaymentRequired, PaymentRequirements, ResourceInfo
+from x402.schemas import (
+    PaymentPayload,
+    PaymentRequired,
+    PaymentRequirements,
+    ResourceInfo,
+    SettleResponse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +47,6 @@ USDC_ASSETS = {
 }
 NO_STORE = {"Cache-Control": "no-store"}
 
-_SETTLEMENT_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 _REQUIREMENT_MATCHER = x402ResourceServer()
 
 
@@ -68,10 +72,9 @@ def _payment_required(
 @dataclass
 class X402Gate:
     requirement: PaymentRequirements
-    facilitator_url: str
-    auth_provider: AuthProvider | None = None
+    facilitator: HTTPFacilitatorClient
 
-    async def settle(self, request: Request) -> str:
+    async def settle(self, request: Request) -> SettleResponse:
         signatures = request.headers.getlist(PAYMENT_SIGNATURE_HEADER)
         if not signatures:
             raise _payment_required(request, self.requirement, "Payment required")
@@ -90,17 +93,8 @@ class X402Gate:
             raise _payment_required(request, self.requirement, "Payment offer does not match")
 
         try:
-            async with httpx.AsyncClient(timeout=_SETTLEMENT_TIMEOUT) as client:
-                facilitator = HTTPFacilitatorClient(
-                    FacilitatorConfig(
-                        url=self.facilitator_url,
-                        auth_provider=self.auth_provider,
-                        http_client=client,
-                    )
-                )
-                # This offer uses the upfront flow. The facilitator validates
-                # the EIP-3009 authorization as part of settlement.
-                result = await facilitator.settle(payload, self.requirement)
+            # The facilitator validates the EIP-3009 authorization on settlement.
+            result = await self.facilitator.settle(payload, self.requirement)
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("x402 settlement request failed (%s)", type(exc).__name__)
             raise HTTPException(
@@ -119,7 +113,6 @@ class X402Gate:
             raise HTTPException(
                 503, "The facilitator returned an inconsistent settlement", headers=NO_STORE
             )
-        receipt = encode_payment_response_header(result)
         if not result.success:
             pending = result.error_reason == "settlement_pending"
             raise HTTPException(
@@ -127,12 +120,12 @@ class X402Gate:
                 "Payment is pending. Reconcile before paying again."
                 if pending
                 else "Payment was rejected",
-                headers={**NO_STORE, PAYMENT_RESPONSE_HEADER: receipt},
+                headers={**NO_STORE, PAYMENT_RESPONSE_HEADER: encode_payment_response_header(result)},
             )
-        return receipt
+        return result
 
 
-def get_x402_gate() -> X402Gate | None:
+def configure_x402(client: httpx.AsyncClient) -> X402Gate | None:
     """Load a fixed offer from configuration without contacting a provider."""
     if os.getenv("X402_ENABLED", "true").strip().lower() not in {"1", "true", "yes"}:
         return None
@@ -169,15 +162,20 @@ def get_x402_gate() -> X402Gate | None:
         },
     )
     if network == BASE_SEPOLIA:
-        return X402Gate(requirement, DEFAULT_FACILITATOR_URL)
+        config = FacilitatorConfig(url=DEFAULT_FACILITATOR_URL, http_client=client)
+    else:
+        key_id = os.getenv("CDP_API_KEY_ID", "").strip()
+        key_secret = os.getenv("CDP_API_KEY_SECRET", "").strip()
+        if not key_id or not key_secret:
+            return None
+        config = FacilitatorConfig(
+            url=COINBASE_FACILITATOR_URL,
+            auth_provider=CreateHeadersAuthProvider(create_cdp_auth_headers(key_id, key_secret)),
+            http_client=client,
+        )
 
-    key_id = os.getenv("CDP_API_KEY_ID", "").strip()
-    key_secret = os.getenv("CDP_API_KEY_SECRET", "").strip()
-    if not key_id or not key_secret:
-        return None
+    return X402Gate(requirement, HTTPFacilitatorClient(config))
 
-    return X402Gate(
-        requirement,
-        COINBASE_FACILITATOR_URL,
-        CreateHeadersAuthProvider(create_cdp_auth_headers(key_id, key_secret)),
-    )
+
+async def get_x402_gate(request: Request) -> X402Gate | None:
+    return getattr(request.app.state, "x402_gate", None)

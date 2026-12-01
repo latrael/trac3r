@@ -24,7 +24,7 @@ MPP_ROUTE = "/mpp/verify"
 MPPHandler = Callable[[PaymentRequest], Awaitable[PaymentResult]]
 
 
-async def _configure_mpp(resources: AsyncExitStack) -> MPPHandler | None:
+async def _configure_mpp(resources: AsyncExitStack, rpc_client: httpx.AsyncClient) -> MPPHandler | None:
     enabled = os.getenv("MPP_ENABLED", "true").strip().lower()
     if enabled in {"0", "false", "no"}:
         return None
@@ -64,9 +64,6 @@ async def _configure_mpp(resources: AsyncExitStack) -> MPPHandler | None:
     else:
         store = await resources.enter_async_context(await SQLiteStore.create(sqlite_path))
 
-    rpc_client = await resources.enter_async_context(
-        httpx.AsyncClient(timeout=httpx.Timeout(30, connect=5))
-    )
     payment = Mpp(
         methods=tempo.charge(
             recipient=recipient,
@@ -94,11 +91,11 @@ async def _configure_mpp(resources: AsyncExitStack) -> MPPHandler | None:
 
 
 @asynccontextmanager
-async def payment_lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def mpp_lifespan(app: FastAPI, rpc_client: httpx.AsyncClient) -> AsyncIterator[None]:
     app.state.mpp_gate = None
     async with AsyncExitStack() as resources:
         try:
-            app.state.mpp_gate = await _configure_mpp(resources)
+            app.state.mpp_gate = await _configure_mpp(resources, rpc_client)
         except (OSError, ValueError, sqlite3.Error, RedisError, httpx.InvalidURL) as exc:
             logger.warning("MPP is unavailable because setup failed (%s)", type(exc).__name__)
         try:

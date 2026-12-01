@@ -30,8 +30,8 @@ BACKEND = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(BACKEND))
 
 from main import app  # noqa: E402
-from services import verification, x402_gate  # noqa: E402
-from routes import verify  # noqa: E402
+from routes import fulfillment  # noqa: E402
+from services import verification  # noqa: E402
 
 BASE = "eip155:8453"
 BASE_SEPOLIA = "eip155:84532"
@@ -63,20 +63,24 @@ def facilitator(monkeypatch):
     ))
     http_client = httpx.AsyncClient
     transport = httpx.MockTransport(settle)
-    monkeypatch.setattr(
-        x402_gate.httpx, "AsyncClient", lambda **options: http_client(transport=transport, **options)
-    )
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **options: http_client(transport=transport, **options))
     return settle, signing_key.public_key()
 
 
 @pytest.fixture
-def client(facilitator, monkeypatch):
+def stored_records(monkeypatch):
     records = {}
     monkeypatch.setattr(
         verification, "put_verification_record", lambda record: records.update({record["hash"]: record})
     )
     monkeypatch.setattr(verification, "get_verification_record", records.get)
-    return TestClient(app), records
+    return records
+
+
+@pytest.fixture
+def client(facilitator, stored_records):
+    with TestClient(app) as http:
+        yield http, stored_records
 
 
 def _signed_payment(client):
@@ -120,13 +124,13 @@ def test_quote_defaults_to_base_mainnet(client, facilitator):
     assert records == {}
 
 
-def test_sepolia_requires_explicit_network(client, facilitator, monkeypatch):
-    http, _ = client
+def test_sepolia_requires_explicit_network(facilitator, monkeypatch):
     settle, _ = facilitator
     monkeypatch.setenv("X402_NETWORK", BASE_SEPOLIA)
     monkeypatch.setenv("X402_PRICE", "$0.025000")
     monkeypatch.delenv("CDP_API_KEY_SECRET")
-    response = http.post("/verify", json=PAYLOAD)
+    with TestClient(app) as http:
+        response = http.post("/verify", json=PAYLOAD)
     assert response.status_code == 402
     [accept] = decode_payment_required_header(response.headers["Payment-Required"]).accepts
     assert (accept.network, accept.asset, accept.amount) == (BASE_SEPOLIA, SEPOLIA_USDC, "25000")
@@ -243,7 +247,7 @@ def test_storage_failure_returns_settlement_receipt_and_proof_hash(client, monke
     async def failed_write(body):
         raise verification.VerificationUnavailable("0xexample")
 
-    monkeypatch.setattr(verify, "verify_and_store", failed_write)
+    monkeypatch.setattr(fulfillment, "verify_and_store", failed_write)
     payment = _signed_payment(http)
     response = _submit_payment(http, payment)
     assert response.status_code == 503
@@ -255,12 +259,12 @@ def test_storage_failure_returns_settlement_receipt_and_proof_hash(client, monke
     ("setting", "value"),
     [("CDP_API_KEY_SECRET", ""), ("X402_ENABLED", "false"), ("X402_PRICE", "$0.0000001")],
 )
-def test_unavailable_x402_fails_closed_only_for_paid_route(client, facilitator, monkeypatch, setting, value):
-    http, records = client
+def test_unavailable_x402_fails_closed_only_for_paid_route(stored_records, facilitator, monkeypatch, setting, value):
     settle, _ = facilitator
     monkeypatch.setenv(setting, value)
-    assert http.post("/verify", json=PAYLOAD).status_code == 503
-    assert http.get("/health").json() == {"status": "ok"}
-    assert http.get("/verify/unknown").json() == {"result": "not_found", "hash": "unknown"}
+    with TestClient(app) as http:
+        assert http.post("/verify", json=PAYLOAD).status_code == 503
+        assert http.get("/health").json() == {"status": "ok"}
+        assert http.get("/verify/unknown").json() == {"result": "not_found", "hash": "unknown"}
     settle.assert_not_called()
-    assert records == {}
+    assert stored_records == {}

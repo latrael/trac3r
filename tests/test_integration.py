@@ -16,6 +16,8 @@ sys.path.insert(0, str(BACKEND))
 
 from fastapi.testclient import TestClient  # noqa: E402
 from moto import mock_aws  # noqa: E402
+from x402.http.utils import decode_payment_response_header  # noqa: E402
+from x402.schemas import SettleResponse  # noqa: E402
 
 from aws.dynamodb import ensure_table  # noqa: E402
 from main import app  # noqa: E402
@@ -45,7 +47,7 @@ TAMPERED_PAYLOAD = {
 
 class SettledPayment:
     async def settle(self, request):
-        return "test-receipt"
+        return SettleResponse(success=True, transaction="0x" + "ab" * 32, network="eip155:8453")
 
 
 class IntegrationTests(unittest.TestCase):
@@ -66,7 +68,7 @@ class IntegrationTests(unittest.TestCase):
     def test_verify_clean_returns_verified(self):
         resp = self.client.post("/verify", json=CLEAN_PAYLOAD)
         self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(resp.headers["Payment-Response"], "test-receipt")
+        self.assertTrue(decode_payment_response_header(resp.headers["Payment-Response"]).success)
         body = resp.json()
         self.assertEqual(body["status"], "verified")
         self.assertGreaterEqual(body["trustScore"], 0.85)

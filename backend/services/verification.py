@@ -24,18 +24,6 @@ class VerificationUnavailable(Exception):
         self.verification_hash = verification_hash
 
 
-def _dataset_to_storage_payload(payload: VerifyRequest) -> list[dict]:
-    return [row.model_dump(mode="json") for row in payload.dataset]
-
-
-def _status_from_trust_score(trust_score: float) -> str:
-    return "verified" if trust_score >= 0.85 else "flagged"
-
-
-def _format_z(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
 def _normalize_stored_timestamp(value: Any) -> Any:
     if not isinstance(value, str) or not value:
         return value
@@ -54,15 +42,14 @@ async def verify_and_store(payload: VerifyRequest) -> VerifyResponse:
 
 
 def _verify_and_store(payload: VerifyRequest) -> VerifyResponse:
-    dataset_payload = _dataset_to_storage_payload(payload)
-    analysis = analyze(dataset_payload)
-
-    trust_score = float(analysis["trustScore"])
-    flags = list(analysis["flags"])
-    status = _status_from_trust_score(trust_score)
+    dataset = [row.model_dump(mode="json") for row in payload.dataset]
+    analysis = analyze(dataset)
+    trust_score = analysis["trustScore"]
+    flags = analysis["flags"]
+    status = "verified" if analysis["status"] == "verified" else "flagged"
     timestamp = datetime.now(timezone.utc)
     verification_hash = generate_hash(
-        dataset=dataset_payload,
+        dataset=dataset,
         trustScore=trust_score,
         flags=flags,
         algorithm=payload.algorithm,
@@ -70,22 +57,7 @@ def _verify_and_store(payload: VerifyRequest) -> VerifyResponse:
         status=status,
     )
 
-    record = {
-        "hash": verification_hash,
-        "trustScore": trust_score,
-        "status": status,
-        "flags": flags,
-        "timestamp": _format_z(timestamp),
-        "algorithm": payload.algorithm,
-        "dataset": dataset_payload,
-    }
-    try:
-        put_verification_record(record)
-    except (BotoCoreError, ClientError) as exc:
-        logger.error("Verification write failed for %s (%s)", verification_hash, type(exc).__name__)
-        raise VerificationUnavailable(verification_hash) from exc
-
-    return VerifyResponse(
+    result = VerifyResponse(
         status=status,
         trustScore=trust_score,
         flags=flags,
@@ -93,6 +65,13 @@ def _verify_and_store(payload: VerifyRequest) -> VerifyResponse:
         algorithm=payload.algorithm,
         timestamp=timestamp,
     )
+    try:
+        put_verification_record({**result.model_dump(mode="json"), "dataset": dataset})
+    except (BotoCoreError, ClientError) as exc:
+        logger.error("Verification write failed for %s (%s)", verification_hash, type(exc).__name__)
+        raise VerificationUnavailable(verification_hash) from exc
+
+    return result
 
 
 async def get_verification_result(hash_value: str) -> dict[str, Any]:
