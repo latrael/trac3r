@@ -44,27 +44,13 @@ async def verify_and_store(payload: VerifyRequest) -> VerifyResponse:
 def _verify_and_store(payload: VerifyRequest) -> VerifyResponse:
     dataset = [row.model_dump(mode="json") for row in payload.dataset]
     analysis = analyze(dataset)
-    trust_score = analysis["trustScore"]
-    flags = analysis["flags"]
-    status = "verified" if analysis["status"] == "verified" else "flagged"
-    timestamp = datetime.now(timezone.utc)
-    verification_hash = generate_hash(
-        dataset=dataset,
-        trustScore=trust_score,
-        flags=flags,
-        algorithm=payload.algorithm,
-        timestamp=timestamp,
-        status=status,
-    )
-
-    result = VerifyResponse(
-        status=status,
-        trustScore=trust_score,
-        flags=flags,
-        hash=verification_hash,
-        algorithm=payload.algorithm,
-        timestamp=timestamp,
-    )
+    report = {
+        **analysis,
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "algorithm": payload.algorithm if payload.algorithm is not None else analysis["detectorVersion"],
+    }
+    verification_hash = generate_hash(dataset, report)
+    result = VerifyResponse(hash=verification_hash, **report)
     try:
         put_verification_record({**result.model_dump(mode="json"), "dataset": dataset})
     except (BotoCoreError, ClientError) as exc:

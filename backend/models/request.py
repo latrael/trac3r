@@ -17,7 +17,8 @@ class DatasetPoint(BaseModel):
     def validate_storage_range(cls, value: float) -> float:
         if 0 < abs(value) < 1e-130:
             raise ValueError("Nonzero values must have a magnitude of at least 1e-130")
-        return value
+        # DynamoDB can read an integral zero back without its original sign.
+        return 0.0 if value == 0 else value
 
     @field_validator("timestamp")
     @classmethod
@@ -34,4 +35,8 @@ class VerifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     dataset: list[DatasetPoint] = Field(..., min_length=1, max_length=500)
-    algorithm: str = Field(..., max_length=128, description="Algorithm version identifier (e.g., trac3r-v1)")
+    algorithm: str | None = Field(
+        None,
+        max_length=128,
+        description="Optional client label. detectorVersion identifies the engine actually used.",
+    )

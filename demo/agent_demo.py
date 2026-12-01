@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import os
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -49,9 +50,8 @@ def api_origin(value: str) -> str:
     return f"{url.scheme}://{url.netloc}"
 
 
-async def submit(protocol, origin, dataset, *, key=None, recipient=None, network="eip155:8453"):
+async def submit(protocol, origin, body, *, key=None, recipient=None, network="eip155:8453"):
     url = origin + ROUTES[protocol]
-    body = {"algorithm": "trac3r-v1", "dataset": dataset}
     if key and protocol == "mpp":
         method = tempo.charge(
             account=TempoAccount.from_key(key),
@@ -105,7 +105,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("protocol", choices=ROUTES)
     parser.add_argument("--api", default=os.environ.get("TRAC3R_API_URL", "http://localhost:8000"))
-    parser.add_argument("--dataset", choices=("clean", "tampered"), default="clean")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--dataset", choices=("clean", "tampered"), default="clean")
+    inputs.add_argument("--input", type=Path, help="Path to a JSON verification request")
     parser.add_argument("--network", choices=BASE_USDC, default="eip155:8453")
     parser.add_argument("--pay", action="store_true", help="Authorize one charge up to 0.01 plus fees")
     parser.add_argument("--recipient", help="Expected receiving wallet for a paid request")
@@ -116,10 +118,18 @@ def main():
         if not key or not args.recipient:
             parser.error("--pay requires TRAC3R_BUYER_KEY and --recipient")
 
-    dataset = clean_dataset if args.dataset == "clean" else tampered_dataset
+    if args.input:
+        try:
+            body = json.loads(args.input.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            parser.error(f"Cannot read request JSON ({type(exc).__name__})")
+        if not isinstance(body, dict) or not isinstance(body.get("dataset"), list):
+            parser.error("Request JSON must be an object with a dataset array")
+    else:
+        body = {"dataset": clean_dataset if args.dataset == "clean" else tampered_dataset}
     try:
         response = asyncio.run(submit(
-            args.protocol, api_origin(args.api), dataset,
+            args.protocol, api_origin(args.api), body,
             key=key, recipient=args.recipient, network=args.network,
         ))
     except (ValueError, httpx.HTTPError, httpx.InvalidURL, MppPaymentError, X402PaymentError) as exc:

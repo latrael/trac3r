@@ -1,172 +1,151 @@
+"""Deterministic anomaly reports for timestamped numeric readings."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
+from collections.abc import Iterator
 from datetime import datetime, timezone
-import statistics
-from typing import Any
+from math import isfinite, sqrt
 
+from . import DETECTOR_VERSION
+from .timeseries import (
+    LEVEL_WINDOW,
+    MIN_CADENCE_INTERVALS,
+    MIN_POINT_SEGMENT,
+    Finding,
+    Observation,
+    level_shifts,
+    point_outliers,
+    sampling_gaps,
+)
 
-REQUIRED_FIELDS = ("timestamp", "value")
+MAX_FINDINGS = 20
+MAX_ROWS_PER_FINDING = 8
 
 
 def analyze(dataset: list[dict]) -> dict:
-    checks = (
-        check_missing_values,
-        check_duplicate_timestamps,
-        check_timestamp_gaps,
-        check_value_spikes,
-        check_replayed_rows,
-    )
+    streams, invalid = _group_observations(dataset)
+    findings = [
+        (source, Finding(
+            "invalid_observation", tuple(rows), "high",
+            f"Invalid observation: {len(rows)} row(s) lack a usable source, timestamp, or value",
+        ))
+        for source, rows in invalid.items()
+    ]
+    coverage = {
+        "rows": len(dataset),
+        "sources": len(streams),
+        "cadenceEvaluatedSources": 0,
+        "levelShiftEvaluatedSources": 0,
+        "pointScoredRows": 0,
+    }
 
-    flags: list[str] = []
-    total_deduction = 0.0
+    for source, observations in streams.items():
+        points, conflicts, duplicates = _resolve_timestamps(observations)
+        gaps = sampling_gaps(points)
+        source_findings = duplicates + [finding for _, finding in gaps]
+        coverage["cadenceEvaluatedSources"] += len(points) > MIN_CADENCE_INTERVALS
+        source_compared_levels = False
+        for interval in _segments(points, [split for split, _ in gaps]):
+            block = [point for point in interval if point.row not in conflicts]
+            shifts = level_shifts(block)
+            source_compared_levels |= len(block) >= 2 * LEVEL_WINDOW
+            source_findings.extend(finding for _, finding in shifts)
+            for regime in _segments(block, [split for split, _ in shifts]):
+                if len(regime) >= MIN_POINT_SEGMENT:
+                    coverage["pointScoredRows"] += len(regime)
+                    source_findings.extend(point_outliers(regime))
+        coverage["levelShiftEvaluatedSources"] += source_compared_levels
+        findings.extend((source, finding) for finding in source_findings)
 
-    for check in checks:
-        check_flags, deduction = check(dataset)
-        flags.extend(check_flags)
-        total_deduction += deduction
-
-    trust_score = round(max(0.0, min(1.0, 1.0 - total_deduction)), 2)
-
+    findings.sort(key=lambda entry: (entry[1].severity != "high", entry[1].rows[0], entry[1].kind))
+    affected_rows = {row for _, finding in findings for row in finding.rows}
+    penalty = 0.4 if any(finding.severity == "high" for _, finding in findings) else 0.2
+    score = 1.0
+    if findings:
+        prevalence = len(affected_rows) / len(dataset)
+        score = round(max(0, 1 - penalty - 0.6 * sqrt(prevalence)), 2)
+    displayed = findings[:MAX_FINDINGS]
     return {
-        "trustScore": trust_score,
-        "flags": flags,
-        "status": _status_for_score(trust_score),
+        "detectorVersion": DETECTOR_VERSION,
+        "trustScore": score,
+        "status": "flagged" if findings else "verified",
+        "flags": [
+            f"{source!r}: {finding.message}" if source is not None else finding.message
+            for source, finding in displayed
+        ],
+        "findingCount": len(findings),
+        "findings": [
+            {
+                "kind": finding.kind,
+                "severity": finding.severity,
+                "source": source,
+                "rows": list(finding.rows[:MAX_ROWS_PER_FINDING]),
+                "affectedRows": len(finding.rows),
+                "observed": finding.observed,
+                "expected": finding.expected,
+            }
+            for source, finding in displayed
+        ],
+        "coverage": coverage,
     }
 
 
-def check_missing_values(dataset: list[dict]) -> tuple[list[str], float]:
-    affected_fields: dict[str, int] = defaultdict(int)
-    fields = set(REQUIRED_FIELDS)
-
-    for row in dataset:
-        fields.update(row.keys())
-
-    for row in dataset:
-        for field in fields:
-            value = row.get(field)
-            if value is None or (isinstance(value, str) and value.strip() == ""):
-                affected_fields[field] += 1
-
-    flags = [
-        f"Missing values detected: {field} is null in {count} rows"
-        for field, count in sorted(affected_fields.items())
-    ]
-    return flags, round(len(flags) * 0.10, 2)
-
-
-def check_duplicate_timestamps(dataset: list[dict]) -> tuple[list[str], float]:
-    timestamps = [
-        row.get("timestamp")
-        for row in dataset
-        if row.get("timestamp") not in (None, "")
-    ]
-    counts = Counter(timestamps)
-    duplicates = [
-        (timestamp, count)
-        for timestamp, count in counts.items()
-        if count >= 2
-    ]
-
-    flags = [
-        f"Duplicate timestamp detected: {timestamp} appears {count} times"
-        for timestamp, count in sorted(duplicates)
-    ]
-    return flags, round(len(flags) * 0.20, 2)
-
-
-def check_timestamp_gaps(dataset: list[dict]) -> tuple[list[str], float]:
-    parsed: list[tuple[int, datetime]] = []
-
-    for index, row in enumerate(dataset, start=1):
-        timestamp = row.get("timestamp")
-        if not timestamp:
+def _group_observations(
+    dataset: list[dict],
+) -> tuple[dict[str, list[Observation]], dict[str | None, list[int]]]:
+    streams = defaultdict(list)
+    invalid = defaultdict(list)
+    for row_number, row in enumerate(dataset, start=1):
+        source = row.get("source")
+        if not isinstance(source, str) or not source.strip():
+            invalid[None].append(row_number)
             continue
         try:
-            parsed.append((index, _parse_timestamp(str(timestamp))))
-        except ValueError:
+            time = datetime.fromisoformat(str(row.get("timestamp")).replace("Z", "+00:00"))
+            if time.tzinfo is None:
+                time = time.replace(tzinfo=timezone.utc)
+            else:
+                time = time.astimezone(timezone.utc)
+            value = float(row.get("value"))
+            if not isfinite(value) or abs(value) >= 1e126:
+                raise ValueError("Reading outside the supported numeric range")
+        except (TypeError, ValueError, OverflowError):
+            invalid[source].append(row_number)
             continue
-
-    parsed.sort(key=lambda item: item[1])
-    if len(parsed) < 3:
-        return [], 0.0
-
-    intervals = [
-        (parsed[i][0], parsed[i + 1][0], (parsed[i + 1][1] - parsed[i][1]).total_seconds())
-        for i in range(len(parsed) - 1)
-    ]
-    positive_intervals = [interval for _, _, interval in intervals if interval > 0]
-    if not positive_intervals:
-        return [], 0.0
-
-    expected_interval = _most_common_interval(positive_intervals)
-
-    for left_row, right_row, interval in intervals:
-        if interval >= expected_interval * 2:
-            return [
-                f"Timestamp gap detected: missing interval between row {left_row} and row {right_row}"
-            ], 0.20
-
-    return [], 0.0
+        streams[source].append(Observation(row_number, time, value))
+    return streams, invalid
 
 
-def check_value_spikes(dataset: list[dict]) -> tuple[list[str], float]:
-    prior_values: list[float] = []
+def _resolve_timestamps(
+    observations: list[Observation],
+) -> tuple[list[Observation], set[int], list[Finding]]:
+    by_time = defaultdict(list)
+    for point in observations:
+        by_time[point.time].append(point)
 
-    for index, row in enumerate(dataset, start=1):
-        value = _numeric_value(row.get("value"))
-        if value is None:
+    points = []
+    conflicts = set()
+    findings = []
+    for time, readings in sorted(by_time.items()):
+        first = readings[0]
+        points.append(first)
+        if len(readings) == 1:
             continue
-
-        window = prior_values[-5:]
-        if len(window) >= 3:
-            median = statistics.median(window)
-            if median > 0 and value > median * 3:
-                pct_above = round((value / median - 1) * 100)
-                return [
-                    f"Major value spike detected: row {index} value is {pct_above}% above rolling median"
-                ], 0.30
-
-        prior_values.append(value)
-
-    return [], 0.0
-
-
-def check_replayed_rows(dataset: list[dict]) -> tuple[list[str], float]:
-    seen: dict[tuple[tuple[str, Any], ...], int] = {}
-
-    for index, row in enumerate(dataset, start=1):
-        fingerprint = tuple(sorted(row.items()))
-        original_index = seen.get(fingerprint)
-        if original_index is not None:
-            return [
-                f"Replayed row detected: row {index} is an exact duplicate of row {original_index}"
-            ], 0.30
-        seen[fingerprint] = index
-
-    return [], 0.0
+        rows = tuple(point.row for point in readings)
+        if any(point.value != first.value for point in readings):
+            conflicts.add(first.row)
+            findings.append(Finding(
+                "timestamp_conflict", rows, "high",
+                f"Conflicting readings at {time.isoformat()} starting at row {first.row}",
+            ))
+        else:
+            findings.append(Finding(
+                "duplicate_reading", rows, "medium",
+                f"{len(rows)} identical readings at {time.isoformat()} starting at row {first.row}",
+            ))
+    return points, conflicts, findings
 
 
-def _status_for_score(score: float) -> str:
-    if score >= 0.85:
-        return "verified"
-    if score >= 0.70:
-        return "warning"
-    return "flagged"
-
-
-def _parse_timestamp(timestamp: str) -> datetime:
-    parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-
-
-def _numeric_value(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _most_common_interval(intervals: list[float]) -> float:
-    counts = Counter(intervals)
-    return counts.most_common(1)[0][0]
+def _segments(points: list[Observation], splits: list[int]) -> Iterator[list[Observation]]:
+    for start, end in zip([0, *splits], [*splits, len(points)]):
+        yield points[start:end]
