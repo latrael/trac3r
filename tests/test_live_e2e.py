@@ -26,12 +26,13 @@ async def test_paid_verification(protocol):
     recipient = os.environ[f"TRAC3R_{protocol.upper()}_RECIPIENT"]
     key = os.environ[f"TRAC3R_{protocol.upper()}_BUYER_KEY"]
     network = os.getenv("TRAC3R_X402_NETWORK", "eip155:8453")
+    body = {"dataset": clean_dataset}
 
-    quote = await submit(protocol, origin, clean_dataset)
+    quote = await submit(protocol, origin, body)
     assert quote.status_code == 402, quote.text
     assert HEADERS[protocol][0] in quote.headers
 
-    paid = await submit(protocol, origin, clean_dataset, key=key, recipient=recipient, network=network)
+    paid = await submit(protocol, origin, body, key=key, recipient=recipient, network=network)
     assert paid.status_code == 200, paid.text
     assert payment_reference(protocol, paid)
     result = paid.json()

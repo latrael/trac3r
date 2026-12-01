@@ -39,7 +39,7 @@
         },
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"algorithm\": \"trac3r-v1\",\n  \"dataset\": [\n    {\n      \"timestamp\": \"2026-04-29T19:00:00Z\",\n      \"source\": \"node1\",\n      \"value\": 1200\n    },\n    {\n      \"timestamp\": \"2026-04-29T19:01:00Z\",\n      \"source\": \"node2\",\n      \"value\": 1215\n    },\n    {\n      \"timestamp\": \"2026-04-29T19:02:00Z\",\n      \"source\": \"node1\",\n      \"value\": 1198\n    }\n  ]\n}"
+          "raw": "{\n  \"dataset\": [\n    {\n      \"timestamp\": \"2026-04-29T19:00:00Z\",\n      \"source\": \"node1\",\n      \"value\": 1200\n    },\n    {\n      \"timestamp\": \"2026-04-29T19:01:00Z\",\n      \"source\": \"node2\",\n      \"value\": 1215\n    },\n    {\n      \"timestamp\": \"2026-04-29T19:02:00Z\",\n      \"source\": \"node1\",\n      \"value\": 1198\n    }\n  ]\n}"
         }
       },
       "event": [
@@ -77,7 +77,7 @@
         },
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"algorithm\": \"trac3r-v1\",\n  \"dataset\": [\n    {\n      \"timestamp\": \"2026-04-29T19:00:00Z\",\n      \"source\": \"node1\",\n      \"value\": 1200\n    },\n    {\n      \"timestamp\": \"2026-04-29T19:01:00Z\",\n      \"source\": \"node2\",\n      \"value\": 1215\n    },\n    {\n      \"timestamp\": \"2026-04-29T19:02:00Z\",\n      \"source\": \"node1\",\n      \"value\": 1198\n    }\n  ]\n}"
+          "raw": "{\n  \"dataset\": [\n    {\n      \"timestamp\": \"2026-04-29T19:00:00Z\",\n      \"source\": \"node1\",\n      \"value\": 1200\n    },\n    {\n      \"timestamp\": \"2026-04-29T19:01:00Z\",\n      \"source\": \"node2\",\n      \"value\": 1215\n    },\n    {\n      \"timestamp\": \"2026-04-29T19:02:00Z\",\n      \"source\": \"node1\",\n      \"value\": 1198\n    }\n  ]\n}"
         }
       },
       "event": [

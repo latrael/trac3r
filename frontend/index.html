@@ -81,7 +81,7 @@
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const datasets = await response.json();
       function updateRequest() {
-        const body = { algorithm: "trac3r-v1", dataset: datasets[dataset.value] };
+        const body = { dataset: datasets[dataset.value] };
         request.textContent = JSON.stringify(body, null, 2);
       }
       dataset.addEventListener("change", updateRequest);

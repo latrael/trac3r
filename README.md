@@ -1,6 +1,6 @@
 # TRAC3R
 
-TRAC3R scores the integrity of sensor datasets before an automated system acts on them. It checks for missing values, duplicate timestamps, gaps, value spikes, and replayed rows. A paid verification returns a trust score, status, flags, and a proof hash stored in DynamoDB.
+TRAC3R detects potential anomalies in timestamped sensor readings. It checks each source for duplicate or conflicting readings, irregular sampling gaps, sharp deviations from a local trend, and sustained level shifts. A paid verification returns structured evidence, detector coverage, a score, and a proof hash stored in DynamoDB.
 
 | Route | Payment | Challenge → credential → receipt |
 | --- | --- | --- |
@@ -9,7 +9,9 @@ TRAC3R scores the integrity of sensor datasets before an automated system acts o
 | `GET /verify/{hash}` | Free proof lookup | |
 | `GET /health` | Free liveness check | |
 
-Both paid routes accept `{"algorithm":"trac3r-v1","dataset":[{"timestamp":"2026-04-29T19:00:00Z","source":"node1","value":1200}]}`. Submit one to 500 rows, with source and algorithm strings of up to 128 characters and finite numeric values in DynamoDB's range. Timestamps without an offset are interpreted as UTC. A valid unpaid request returns HTTP 402, and a paid retry receives the existing verification JSON after settlement and storage.
+Both paid routes accept `{"dataset":[{"timestamp":"2026-04-29T19:00:00Z","source":"node1","value":1200}]}`. Submit one to 500 rows with a source name and finite numeric value within DynamoDB's range. Source names and the optional `algorithm` label can contain up to 128 characters each. Timestamps without an offset are interpreted as UTC. A valid unpaid request returns HTTP 402. A paid retry returns the report after settlement and storage.
+
+Use a separate source name for each sensor and metric. Aim for at least 12 recent readings per source. Read `findings` for the anomaly types and original one-based row numbers, and check `coverage.pointScoredRows` before relying on a `verified` result. See the [methods, thresholds, and response contract](docs/ANOMALY_DETECTION.md).
 
 ## Run locally
 
@@ -64,6 +66,7 @@ The MPP offer uses Tempo mainnet chain `4217`, OUSD `0x20c0000000000000000000006
 # Get a 402 offer without a buyer key or payment.
 backend/venv/bin/python -m demo.agent_demo x402
 backend/venv/bin/python -m demo.agent_demo mpp --dataset tampered
+backend/venv/bin/python -m demo.agent_demo x402 --input request.json
 
 # Run offline tests. Live payment tests are skipped by default.
 backend/venv/bin/python -m pytest -q
@@ -76,7 +79,7 @@ backend/venv/bin/python -m demo.agent_demo x402 --pay --recipient "$TRAC3R_X402_
 backend/venv/bin/python -m demo.agent_demo mpp --pay --recipient "$TRAC3R_MPP_RECIPIENT"
 ```
 
-The demo caps the payment at 0.01 USDC or OUSD per request, plus applicable network fees. Pass `--api` for a different service origin and `--network eip155:84532` for Base Sepolia. The old `POST /agent/verify` browser sponsorship route has been removed. Migrate callers to a buyer-side client.
+The demo caps the payment at 0.01 USDC or OUSD per request, plus applicable network fees. Use `--input request.json` to analyze your dataset, `--api` for a different service origin, or `--network eip155:84532` for Base Sepolia. The old `POST /agent/verify` browser sponsorship route has been removed. Migrate callers to a buyer-side client.
 
 ## Settlement recovery and rollout
 
