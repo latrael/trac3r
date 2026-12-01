@@ -85,7 +85,7 @@ def put_verification_record(record: dict) -> None:
 
 
 def get_verification_record(hash_value: str) -> Optional[dict]:
-    response = get_table().get_item(Key={"hash": hash_value})
+    response = get_table().get_item(Key={"hash": hash_value}, ConsistentRead=True)
     item = response.get("Item")
     if not item:
         return None

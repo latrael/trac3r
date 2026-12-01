@@ -20,6 +20,9 @@ ENV/
 .env
 .env.local
 
+# Local MPP replay store
+.trac3r-mpp.sqlite3*
+
 # Local-only
 .claude/
 docs/DEMO_SCRIPT.md
