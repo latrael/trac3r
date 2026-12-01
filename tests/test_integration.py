@@ -1,13 +1,11 @@
 """Integration tests for the FastAPI /verify routes wired to DynamoDB.
 
-DynamoDB is faked with moto so the suite runs offline. The x402 payment gate
-is disabled here (X402_ENABLED=false) — payment-protocol behavior is covered
-by tests/test_x402_gate.py (offline) and tests/test_live_e2e.py (real Base
-Sepolia round-trip).
+DynamoDB and settlement are stubbed so the suite runs offline. Protocol
+behavior is covered in the payment gate tests.
 """
 from __future__ import annotations
 
-import os
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -16,18 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
 sys.path.insert(0, str(BACKEND))
 
-os.environ["AWS_ACCESS_KEY_ID"] = "testing"
-os.environ["AWS_SECRET_ACCESS_KEY"] = "testing"
-os.environ["AWS_SESSION_TOKEN"] = "testing"
-os.environ["AWS_REGION"] = "us-east-1"
-os.environ["DYNAMODB_TABLE"] = "trac3r-verifications-test"
-os.environ["X402_ENABLED"] = "false"
-
 from fastapi.testclient import TestClient  # noqa: E402
 from moto import mock_aws  # noqa: E402
 
 from aws.dynamodb import ensure_table  # noqa: E402
 from main import app  # noqa: E402
+from services.x402_gate import get_x402_gate  # noqa: E402
 from utils.hash import generate_hash  # noqa: E402
 
 
@@ -51,10 +43,19 @@ TAMPERED_PAYLOAD = {
 }
 
 
-@mock_aws
+class SettledPayment:
+    async def settle(self, request):
+        return "test-receipt"
+
+
 class IntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
+        aws = mock_aws()
+        aws.start()
+        self.addCleanup(aws.stop)
         ensure_table()
+        app.dependency_overrides[get_x402_gate] = SettledPayment
+        self.addCleanup(app.dependency_overrides.pop, get_x402_gate)
         self.client = TestClient(app)
 
     def test_health(self):
@@ -65,6 +66,7 @@ class IntegrationTests(unittest.TestCase):
     def test_verify_clean_returns_verified(self):
         resp = self.client.post("/verify", json=CLEAN_PAYLOAD)
         self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.headers["Payment-Response"], "test-receipt")
         body = resp.json()
         self.assertEqual(body["status"], "verified")
         self.assertGreaterEqual(body["trustScore"], 0.85)
@@ -80,6 +82,25 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(body["status"], "flagged")
         self.assertLessEqual(body["trustScore"], 0.70)
         self.assertGreaterEqual(len(body["flags"]), 1)
+
+    def test_verify_accepts_mixed_naive_and_offset_timestamps(self):
+        dataset = [dict(row) for row in CLEAN_PAYLOAD["dataset"]]
+        dataset[1]["timestamp"] = "2026-04-29T19:01:00"
+        resp = self.client.post("/verify", json={**CLEAN_PAYLOAD, "dataset": dataset})
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+    def test_unstorable_dataset_is_rejected_before_payment(self):
+        for path in ("/verify", "/mpp/verify"):
+            for value in (float("nan"), 1e-131, 1e126):
+                with self.subTest(path=path, value=value):
+                    dataset = [{**CLEAN_PAYLOAD["dataset"][0], "value": value}]
+                    body = json.dumps({**CLEAN_PAYLOAD, "dataset": dataset})
+                    response = self.client.post(
+                        path, content=body, headers={"Content-Type": "application/json"}
+                    )
+                    self.assertEqual(response.status_code, 422, response.text)
+                    self.assertNotIn("payment-response", response.headers)
+                    self.assertNotIn("payment-receipt", response.headers)
 
     def test_status_is_normalized_to_verified_or_flagged_only(self):
         warning_payload = {

@@ -1,13 +1,27 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
+
+from botocore.exceptions import BotoCoreError, ClientError
+from starlette.concurrency import run_in_threadpool
 
 from aws.dynamodb import get_verification_record, put_verification_record
 from engine.analyzer import analyze
 from models.request import VerifyRequest
 from models.response import VerifyResponse
 from utils.hash import generate_hash
+
+logger = logging.getLogger(__name__)
+
+
+class VerificationUnavailable(Exception):
+    """The verification record could not be written to DynamoDB."""
+
+    def __init__(self, verification_hash: str):
+        super().__init__("Verification storage is unavailable")
+        self.verification_hash = verification_hash
 
 
 def _dataset_to_storage_payload(payload: VerifyRequest) -> list[dict]:
@@ -36,6 +50,10 @@ def _normalize_stored_timestamp(value: Any) -> Any:
 
 
 async def verify_and_store(payload: VerifyRequest) -> VerifyResponse:
+    return await run_in_threadpool(_verify_and_store, payload)
+
+
+def _verify_and_store(payload: VerifyRequest) -> VerifyResponse:
     dataset_payload = _dataset_to_storage_payload(payload)
     analysis = analyze(dataset_payload)
 
@@ -61,7 +79,11 @@ async def verify_and_store(payload: VerifyRequest) -> VerifyResponse:
         "algorithm": payload.algorithm,
         "dataset": dataset_payload,
     }
-    put_verification_record(record)
+    try:
+        put_verification_record(record)
+    except (BotoCoreError, ClientError) as exc:
+        logger.error("Verification write failed for %s (%s)", verification_hash, type(exc).__name__)
+        raise VerificationUnavailable(verification_hash) from exc
 
     return VerifyResponse(
         status=status,
@@ -74,7 +96,7 @@ async def verify_and_store(payload: VerifyRequest) -> VerifyResponse:
 
 
 async def get_verification_result(hash_value: str) -> dict[str, Any]:
-    record = get_verification_record(hash_value)
+    record = await run_in_threadpool(get_verification_record, hash_value)
     if not record:
         return {"result": "not_found", "hash": hash_value}
 

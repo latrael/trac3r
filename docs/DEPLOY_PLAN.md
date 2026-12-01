@@ -1,5 +1,7 @@
 # TRAC3R Public Deploy Plan
 
+> This is the original hackathon deployment plan. Use the [current payment configuration](../README.md) for the Base mainnet and Tempo routes.
+
 A pragmatic plan to put TRAC3R on the public internet for free (or near-free), with the core x402 demo flow working end-to-end. Hand this file to a fresh chat and it should have everything needed to execute.
 
 ---

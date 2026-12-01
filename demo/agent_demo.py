@@ -1,105 +1,145 @@
-"""Autonomous agent simulation for the TRAC3R demo.
-
-The agent calls POST /verify before acting on a dataset. The /verify endpoint
-is x402-gated, so the agent's HTTP session is wrapped with x402 payment
-handling — on a 402 response it signs an EIP-3009 payment authorization with
-the buyer's private key and retries automatically.
-
-Required env (in .env at repo root):
-    BUYER_KEY=0x...            # private key for the demo buyer wallet (Base Sepolia, funded with USDC + ETH)
-    API_URL=http://localhost:8000   # optional, defaults to localhost
-
-Run:
-    pip install -r demo/requirements.txt
-    python demo/agent_demo.py
-"""
+"""Preview or pay for one TRAC3R verification from a buyer's machine."""
 from __future__ import annotations
 
+import argparse
+import asyncio
+import json
 import os
-import sys
-from pathlib import Path
+from urllib.parse import urlsplit
 
-import requests
-from dotenv import load_dotenv
+import httpx
 from eth_account import Account
-from x402 import x402ClientSync
-from x402.http.clients.requests import wrapRequestsWithPayment
+from mpp import Receipt
+from mpp.client import Mpp
+from mpp.errors import PaymentError as MppPaymentError
+from mpp.methods.tempo import OUSD, TempoAccount
+from mpp.methods.tempo import client as tempo
+from x402 import x402Client
+from x402.http import decode_payment_response_header, x402HTTPClient
 from x402.mechanisms.evm.exact import ExactEvmClientScheme
 from x402.mechanisms.evm.signers import EthAccountSigner
+from x402.schemas.errors import PaymentError as X402PaymentError
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+from demo.demo_data import clean_dataset, tampered_dataset
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from demo_data import clean_dataset, tampered_dataset  # noqa: E402
-
-API_URL = os.environ.get("API_URL", "http://localhost:8000")
-NETWORK = os.environ.get("X402_NETWORK", "eip155:84532")  # Base Sepolia
-TRUST_THRESHOLD = 0.70
-
-
-def _build_session() -> requests.Session:
-    key = os.environ.get("BUYER_KEY")
-    if not key:
-        raise SystemExit("BUYER_KEY not set in .env — cannot sign x402 payments.")
-
-    account = Account.from_key(key)
-    signer = EthAccountSigner(account)
-    client = x402ClientSync()
-    client.register(NETWORK, ExactEvmClientScheme(signer=signer))
-    return wrapRequestsWithPayment(requests.Session(), client)
+BASE_USDC = {
+    "eip155:8453": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "eip155:84532": "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
+}
+ROUTES = {"x402": "/verify", "mpp": "/mpp/verify"}
+HEADERS = {
+    "x402": ("Payment-Required", "Payment-Response"),
+    "mpp": ("WWW-Authenticate", "Payment-Receipt"),
+}
+MAX_ATOMIC_AMOUNT = 10_000
 
 
-def agent_decision(label: str, session: requests.Session, dataset: list[dict]) -> bool:
-    payload = {"algorithm": "trac3r-v1", "dataset": dataset}
+def api_origin(value: str) -> str:
+    url = urlsplit(value)
+    localhost = url.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        not url.hostname
+        or url.username is not None
+        or url.path not in {"", "/"}
+        or url.query
+        or url.fragment
+        or (url.scheme != "https" and not (localhost and url.scheme == "http"))
+    ):
+        raise ValueError("Use an HTTPS API origin or a local HTTP origin")
+    return f"{url.scheme}://{url.netloc}"
 
+
+async def submit(protocol, origin, dataset, *, key=None, recipient=None, network="eip155:8453"):
+    url = origin + ROUTES[protocol]
+    body = {"algorithm": "trac3r-v1", "dataset": dataset}
+    if key and protocol == "mpp":
+        method = tempo.charge(
+            account=TempoAccount.from_key(key),
+            currency=OUSD,
+            expected_recipients=[recipient],
+            allowed_chain_ids=[4217],
+            max_atomic_amount=MAX_ATOMIC_AMOUNT,
+        )
+        async with Mpp(methods=[method], allowed_origins=[origin], max_payment_retries=1) as buyer:
+            return await buyer.fetch(url, method="POST", json=body)
+
+    async with httpx.AsyncClient(timeout=60) as http:
+        quote = await http.post(url, json=body)
+        if not key or quote.status_code != 402:
+            return quote
+
+        signer = EthAccountSigner(Account.from_key(key))
+        client = x402Client().register(network, ExactEvmClientScheme(signer=signer))
+
+        def allowed_terms(version, offers):
+            return [
+                offer for offer in offers
+                if version == 2
+                and offer.scheme == "exact"
+                and offer.network == network
+                and offer.asset.lower() == BASE_USDC[network]
+                and offer.pay_to.lower() == recipient.lower()
+                and 0 < int(offer.amount) <= MAX_ATOMIC_AMOUNT
+            ]
+
+        client.register_policy(allowed_terms)
+        headers, _ = await x402HTTPClient(client).handle_402_response(
+            quote.headers, quote.content, url
+        )
+        return await http.post(url, headers=headers, json=body)
+
+
+def payment_reference(protocol, response):
+    receipt = response.headers.get(HEADERS[protocol][1])
+    if not receipt:
+        return None
+    if protocol == "mpp":
+        payment = Receipt.from_payment_receipt(receipt)
+        return payment.reference if payment.status == "success" else None
+
+    settlement = decode_payment_response_header(receipt)
+    return settlement.transaction if settlement.success else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("protocol", choices=ROUTES)
+    parser.add_argument("--api", default=os.environ.get("TRAC3R_API_URL", "http://localhost:8000"))
+    parser.add_argument("--dataset", choices=("clean", "tampered"), default="clean")
+    parser.add_argument("--network", choices=BASE_USDC, default="eip155:8453")
+    parser.add_argument("--pay", action="store_true", help="Authorize one charge up to 0.01 plus fees")
+    parser.add_argument("--recipient", help="Expected receiving wallet for a paid request")
+    args = parser.parse_args()
+    key = None
+    if args.pay:
+        key = os.environ.get("TRAC3R_BUYER_KEY")
+        if not key or not args.recipient:
+            parser.error("--pay requires TRAC3R_BUYER_KEY and --recipient")
+
+    dataset = clean_dataset if args.dataset == "clean" else tampered_dataset
     try:
-        response = session.post(f"{API_URL}/verify", json=payload, timeout=60)
-    except requests.RequestException as exc:
-        print(f"[{label}] Network error contacting {API_URL}: {exc}")
-        return False
+        response = asyncio.run(submit(
+            args.protocol, api_origin(args.api), dataset,
+            key=key, recipient=args.recipient, network=args.network,
+        ))
+    except (ValueError, httpx.HTTPError, httpx.InvalidURL, MppPaymentError, X402PaymentError) as exc:
+        parser.exit(
+            1, f"{type(exc).__name__} during request. Check the wallet before retrying a paid call.\n"
+        )
 
-    if response.status_code != 200:
-        print(f"[{label}] {response.status_code} {response.reason}: {response.text[:300]}")
-        return False
-
-    result = response.json()
-    score = result.get("trustScore")
-    flags = result.get("flags", [])
-    status = result.get("status", "unknown")
-    explanation = result.get("explanation", "N/A")
-
-    print(f"--- {label} ---")
-    settle_header = response.headers.get("x-payment-response") or response.headers.get(
-        "X-PAYMENT-RESPONSE"
-    )
-    if settle_header:
-        print(f"Payment settled: {settle_header[:80]}…")
-
-    if score is None:
-        print(f"[{label}] Response missing trustScore: {result}")
-        return False
-
-    if score >= TRUST_THRESHOLD:
-        print(f"Agent proceeding. Trust score: {score}. Status: {status}.")
-        if explanation != "N/A":
-            print(f"  Explanation: {explanation}")
-        return True
-
-    print(f"Agent refused to act. Trust score: {score}. Status: {status}.")
-    if flags:
-        print(f"  Reason: {', '.join(flags)}")
-    print(f"  Explanation: {explanation}")
-    return False
-
-
-def main() -> int:
-    session = _build_session()
-    print(f"Calling TRAC3R at {API_URL} (network={NETWORK})\n")
-    agent_decision("Clean Data", session, clean_dataset)
-    print()
-    agent_decision("Tampered Data", session, tampered_dataset)
-    return 0
+    challenge, receipt = HEADERS[args.protocol]
+    print(f"HTTP {response.status_code}")
+    for header in (challenge, receipt):
+        if header in response.headers:
+            print(f"{header}: {response.headers[header]}")
+    try:
+        print(json.dumps(response.json(), indent=2))
+    except ValueError:
+        print(response.text)
+    if args.pay:
+        return 0 if response.is_success and payment_reference(args.protocol, response) else 1
+    return 0 if response.status_code == 402 and challenge in response.headers else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

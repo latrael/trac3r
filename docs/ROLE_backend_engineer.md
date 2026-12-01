@@ -1,5 +1,7 @@
 # TRAC3R — Backend Engineer (Consolidated, Post-Day-2)
 
+> This is the original backend role brief. See the [current API contract](../README.md) for live payment headers and routes.
+
 Single source of truth for the backend after the AWS → Supabase pivot. This
 supersedes `ROLE_backend_engineer_1_api_lead.md`,
 `ROLE_backend_engineer_2_detection.md`, and
